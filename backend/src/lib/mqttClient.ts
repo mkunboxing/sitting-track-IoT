@@ -305,6 +305,13 @@ export function startMqttClient(): void {
     console.log('[MQTT] Reconnecting to broker ...');
   });
 
+  mqttClient.on('disconnect', (packet) => {
+    console.warn(
+      `[MQTT] Broker disconnected client (reasonCode=${packet.reasonCode})`,
+      packet.properties?.reasonString ?? ''
+    );
+  });
+
   mqttClient.on('close', () => {
     // Fired during every reconnect cycle; keep the log quiet-ish but present
     console.log('[MQTT] Connection closed');
