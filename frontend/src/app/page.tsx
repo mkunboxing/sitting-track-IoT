@@ -268,66 +268,9 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // ── Real-Time Session Events (Server-Sent Events) ─────────────────────────
-  // Instantly refreshes the dashboard the EXACT millisecond the device's
-  // telemetry transitions the session. Live distance arrives via the 2.5s
-  // poll below, not via SSE. The stream is authenticated with the session
-  // cookie and only delivers this user's session events.
-  useEffect(() => {
-    if (!user) return;
-
-    let es: EventSource | null = null;
-    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
-
-    const connectSSE = () => {
-      if (typeof window === 'undefined') return;
-
-      try {
-        es = new EventSource(apiUrl('/api/sitting/stream'), { withCredentials: true });
-
-        es.onmessage = (event) => {
-          try {
-            const payload = JSON.parse(event.data);
-            if (payload.type === 'POSTURE_CHANGE') {
-              // Posture shifted (relaxing ↔ attentive) — refresh metrics and
-              // timers instantly, without session start/stop chimes
-              fetchStatus(true);
-              return;
-            }
-            if (payload.type === 'STATUS_CHANGE') {
-              console.log('[Real-Time Telemetry] Instant event received from device:', payload.action);
-              // Trigger instant data refresh, audio chime, and notification (< 20ms)
-              fetchStatus(true);
-            }
-          } catch {
-            fetchStatus(true);
-          }
-        };
-
-        es.onerror = () => {
-          es?.close();
-          // Auto-reconnect after 3 seconds if disconnected
-          reconnectTimeout = setTimeout(connectSSE, 3000);
-        };
-      } catch (err) {
-        console.warn('SSE connection failed, falling back to Web Worker polling:', err);
-      }
-    };
-
-    connectSSE();
-
-    return () => {
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      es?.close();
-    };
-  }, [fetchStatus, user]);
-
-  // Live polling: every 2.5 seconds via dedicated Web Worker — the primary
-  // data channel (session, posture, stats AND the latest distance reported by
-  // the device's telemetry POSTs). SSE above adds instant push for session
-  // events; this poll reconciles anything missed and triggers the server's
-  // stale-session auto-close check. Dedicated Web Workers bypass Chrome's
-  // background tab timer throttling completely.
+  // Live polling: via dedicated Web Worker — the data channel for session,
+  // posture, stats AND the latest distance reported by the device's telemetry.
+  // Dedicated Web Workers bypass Chrome's background tab timer throttling.
   useEffect(() => {
     if (!user || !isPolling) {
       backgroundTimer.stop('poll');

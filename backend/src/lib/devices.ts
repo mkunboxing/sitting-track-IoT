@@ -166,6 +166,7 @@ export async function linkDevice(
         [deviceId, userId, friendlyName ?? 'Desk Sensor', hashedSecret]
       );
       if (!created) return { status: 'db_error', error: 'Failed to insert device' };
+      await backfillActiveSessionOwner(deviceId, userId);
       return { status: 'linked', device: created };
     } catch (insertErr: unknown) {
       // Lost a claim race (unique index) — re-read and report honestly
