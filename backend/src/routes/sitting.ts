@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getSupabaseServerClient, isSupabaseConfigured } from '../lib/supabase';
+import { isDatabaseConfigured, query, queryOne } from '../lib/db';
 import { eventBroadcaster } from '../lib/eventBroadcaster';
 import { requireAuth } from '../lib/auth';
 import { getUserDeviceIds } from '../lib/devices';
@@ -34,7 +34,7 @@ sittingRouter.get('/status', requireAuth, async (req, res) => {
   res.set('Cache-Control', 'no-store');
 
   const user = req.authUser!;
-  const configured = isSupabaseConfigured();
+  const configured = isDatabaseConfigured();
 
   // Extract client timezone from query param or header (defaults to UTC if missing)
   const tzParam = singleQuery(req.query.tz) ?? req.get('x-timezone');
@@ -78,24 +78,21 @@ sittingRouter.get('/status', requireAuth, async (req, res) => {
   }
 
   try {
-    const supabase = getSupabaseServerClient();
-
     // 1. Fetch the globally active session for stale-check hygiene. This runs
     //    on the active session whatever its owner, so an abandoned session
     //    (device powered off mid-sit) can never block ANY new session — the
     //    partial unique index allows at most one active session in total.
     //    Nothing from it is exposed unless it belongs to the caller.
-    const { data: globalActive, error: activeError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    let globalActiveSession = globalActive;
-
-    if (activeError) {
+    type ActiveSittingSession = SittingSession & { last_heartbeat_at?: string | null };
+    let globalActiveSession: ActiveSittingSession | null = null;
+    try {
+      globalActiveSession = await queryOne<ActiveSittingSession>(
+        `SELECT * FROM sitting_sessions
+         WHERE ended_at IS NULL
+         ORDER BY started_at DESC
+         LIMIT 1`
+      );
+    } catch (activeError) {
       console.error('[API /sitting/status] Error fetching active session:', activeError);
     }
 
@@ -123,17 +120,23 @@ sittingRouter.get('/status', requireAuth, async (req, res) => {
         // Flush the running posture stretch up to last contact before closing
         const postureTotals = accumulatePosture(activeSession, new Date(autoEndTime));
 
-        await supabase
-          .from('sitting_sessions')
-          .update({
-            ended_at: autoEndTime,
-            duration_seconds: closedDuration,
-            posture_state: null,
-            posture_changed_at: null,
-            relax_seconds: postureTotals.relaxSeconds,
-            attentive_seconds: postureTotals.attentiveSeconds,
-          })
-          .eq('id', activeSession.id);
+        await query(
+          `UPDATE sitting_sessions
+           SET ended_at = $1,
+               duration_seconds = $2,
+               posture_state = NULL,
+               posture_changed_at = NULL,
+               relax_seconds = $3,
+               attentive_seconds = $4
+           WHERE id = $5`,
+          [
+            autoEndTime,
+            closedDuration,
+            postureTotals.relaxSeconds,
+            postureTotals.attentiveSeconds,
+            activeSession.id,
+          ]
+        );
 
         console.log(`[API] Auto-closed abandoned session ${activeSession.id} because module was powered off.`);
 
@@ -158,19 +161,23 @@ sittingRouter.get('/status', requireAuth, async (req, res) => {
     // 2. Fetch the caller's sessions that intersect with the last 7 days
     //    (including today). A session intersects if ended_at is null OR
     //    ended_at >= sevenDaysAgoUtc. Other users' sessions never appear.
-    const { data: recentSessions, error: recentError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .eq('user_id', user.id)
-      .or(`ended_at.gte.${sevenDaysAgoUtc.toISOString()},ended_at.is.null`)
-      .order('started_at', { ascending: false });
-
-    if (recentError) {
+    let allSessions: SittingSession[] = [];
+    try {
+      const recentResult = await query<SittingSession>(
+        `SELECT * FROM sitting_sessions
+         WHERE user_id = $1
+           AND (ended_at >= $2 OR ended_at IS NULL)
+         ORDER BY started_at DESC`,
+        [user.id, sevenDaysAgoUtc.toISOString()]
+      );
+      allSessions = recentResult.rows;
+    } catch (recentError) {
       console.error('[API /sitting/status] Error fetching recent sessions:', recentError);
-      return res.status(500).json({ success: false, error: recentError.message });
+      return res.status(500).json({
+        success: false,
+        error: recentError instanceof Error ? recentError.message : 'Failed to fetch recent sessions',
+      });
     }
-
-    const allSessions: SittingSession[] = recentSessions || [];
 
     // Calculate active duration and its live relax/attentive split
     let activeDurationSeconds = 0;
@@ -302,10 +309,10 @@ sittingRouter.get('/stream', requireAuth, (req, res) => {
 // Authenticated: a simulated session is owned by the logged-in user.
 // ─────────────────────────────────────────────────────────────
 sittingRouter.post('/simulate', requireAuth, async (req, res) => {
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return res.status(503).json({
       success: false,
-      error: 'Database not configured. Please set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in backend/.env',
+      error: 'Database not configured. Please set DATABASE_URL in backend/.env',
     });
   }
 

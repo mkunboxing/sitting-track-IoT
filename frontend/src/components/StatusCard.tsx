@@ -110,9 +110,9 @@ export function StatusCard({
         <div className="mb-6 p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-start gap-3">
           <AlertCircle className="w-5 h-5 text-acc-amber shrink-0 mt-0.5" />
           <div className="text-xs text-acc-amber-strong space-y-1">
-            <p className="font-semibold text-acc-amber-soft">Supabase Not Connected Yet</p>
+            <p className="font-semibold text-acc-amber-soft">Database Not Connected Yet</p>
             <p>
-              Please add your <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">SUPABASE_URL</code> and <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">SUPABASE_SERVICE_ROLE_KEY</code> in <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">.env.local</code> and run the SQL migration in <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">supabase/schema.sql</code>.
+              Please add your <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">DATABASE_URL</code> in <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">backend/.env</code> and run the SQL schema in <code className="px-1 py-0.5 bg-black/40 rounded text-acc-amber-strong">supabase/schema.sql</code>.
             </p>
           </div>
         </div>

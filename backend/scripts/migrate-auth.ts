@@ -18,39 +18,34 @@
  */
 import 'dotenv/config';
 import bcrypt from 'bcryptjs';
-import { getSupabaseServerClient, isSupabaseConfigured } from '../src/lib/supabase.js';
+import { getPool, isDatabaseConfigured, query, queryOne } from '../src/lib/db.js';
 
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'admin').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const DEVICE_ID = (process.env.DEVICE_ID || 'sitting-tracker-01').trim();
 
 async function main(): Promise<void> {
-  if (!isSupabaseConfigured()) {
-    console.error('✗ Supabase is not configured — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in backend/.env');
+  if (!isDatabaseConfigured()) {
+    console.error('✗ Database is not configured — set DATABASE_URL in backend/.env');
     process.exit(1);
   }
-  const supabase = getSupabaseServerClient();
 
   // 0. Make sure the SQL migration ran (users table must exist)
-  const probe = await supabase.from('users').select('id').limit(1);
-  if (probe.error) {
+  try {
+    await query('SELECT id FROM users LIMIT 1');
+  } catch (probeErr: unknown) {
     console.error('✗ The "users" table is missing. Apply the SQL migration FIRST:');
-    console.error('    supabase/migrations/20261004000000_auth_users_devices.sql');
-    console.error(`  (Supabase said: ${probe.error.message})`);
+    console.error('    supabase/schema.sql');
+    console.error(`  (Database said: ${probeErr instanceof Error ? probeErr.message : probeErr})`);
     process.exit(1);
   }
 
   // 1. Default test/admin account (never overwrite an existing one)
   console.log(`\n[1/3] Admin account (${ADMIN_USERNAME})`);
-  // ilike is only a pre-filter (it treats "_" as a wildcard); exact-match here
-  const { data: adminCandidates } = await supabase
-    .from('users')
-    .select('id, username')
-    .ilike('username', ADMIN_USERNAME)
-    .limit(20);
-  const existingAdmin = (adminCandidates ?? []).find(
-    (row: { username: string }) => row.username.toLowerCase() === ADMIN_USERNAME.toLowerCase()
-  ) ?? null;
+  const existingAdmin = await queryOne<{ id: string; username: string }>(
+    `SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 1`,
+    [ADMIN_USERNAME]
+  );
 
   let adminId: string;
   if (existingAdmin) {
@@ -58,13 +53,14 @@ async function main(): Promise<void> {
     console.log(`  = already exists (${existingAdmin.id}) — left untouched`);
   } else {
     const passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 10);
-    const { data: created, error } = await supabase
-      .from('users')
-      .insert({ username: ADMIN_USERNAME, password_hash: passwordHash })
-      .select('id, username')
-      .single();
-    if (error) {
-      console.error(`  ✗ Failed to create admin account: ${error.message}`);
+    const created = await queryOne<{ id: string; username: string }>(
+      `INSERT INTO users (username, password_hash)
+       VALUES ($1, $2)
+       RETURNING id, username`,
+      [ADMIN_USERNAME, passwordHash]
+    );
+    if (!created) {
+      console.error('  ✗ Failed to create admin account');
       process.exit(1);
     }
     adminId = created.id;
@@ -76,51 +72,42 @@ async function main(): Promise<void> {
 
   // 2. Assign every existing sitting session to the admin account
   console.log('\n[2/3] Existing sitting sessions');
-  const { data: assigned, error: assignError } = await supabase
-    .from('sitting_sessions')
-    .update({ user_id: adminId, device_id: DEVICE_ID })
-    .is('user_id', null)
-    .select('id');
-
-  if (assignError) {
-    console.error(`  ✗ Failed to assign sessions: ${assignError.message}`);
-    process.exit(1);
-  }
-  console.log(`  ✓ ${assigned?.length ?? 0} existing session(s) assigned to ${ADMIN_USERNAME} (user_id was null) — nothing deleted`);
+  const assigned = await query<{ id: string }>(
+    `UPDATE sitting_sessions
+     SET user_id = $1, device_id = $2
+     WHERE user_id IS NULL
+     RETURNING id`,
+    [adminId, DEVICE_ID]
+  );
+  console.log(`  ✓ ${assigned.rows.length} existing session(s) assigned to ${ADMIN_USERNAME} (user_id was null) — nothing deleted`);
 
   // 3. Register + link the Arduino to the admin account
   console.log(`\n[3/3] Device linking (${DEVICE_ID})`);
-  const { data: device } = await supabase
-    .from('devices')
-    .select('id, device_id, user_id')
-    .eq('device_id', DEVICE_ID)
-    .maybeSingle();
+  const device = await queryOne<{ id: string; device_id: string; user_id: string | null }>(
+    `SELECT id, device_id, user_id FROM devices WHERE device_id = $1 LIMIT 1`,
+    [DEVICE_ID]
+  );
 
   if (!device) {
-    const { error } = await supabase
-      .from('devices')
-      .insert({ device_id: DEVICE_ID, user_id: adminId, name: 'Desk Sensor' });
-    if (error) {
-      console.error(`  ✗ Failed to register device: ${error.message}`);
-      process.exit(1);
-    }
+    await query(
+      `INSERT INTO devices (device_id, user_id, name)
+       VALUES ($1, $2, 'Desk Sensor')`,
+      [DEVICE_ID, adminId]
+    );
     console.log(`  ✓ registered and linked to ${ADMIN_USERNAME}`);
   } else if (device.user_id === adminId) {
     console.log('  = already linked to the admin account');
   } else if (device.user_id === null) {
-    const { error } = await supabase
-      .from('devices')
-      .update({ user_id: adminId })
-      .eq('id', device.id);
-    if (error) {
-      console.error(`  ✗ Failed to link device: ${error.message}`);
-      process.exit(1);
-    }
+    await query(
+      `UPDATE devices SET user_id = $1 WHERE id = $2`,
+      [adminId, device.id]
+    );
     console.log(`  ✓ linked to ${ADMIN_USERNAME}`);
   } else {
     console.log(`  ⚠ already linked to another user (${device.user_id}) — left untouched`);
   }
 
+  await getPool().end();
   console.log('\nDone. Log in on the dashboard with the admin account; new users can sign up and link their own devices.');
 }
 

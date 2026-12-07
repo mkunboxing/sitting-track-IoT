@@ -10,7 +10,7 @@ import {
   SESSION_COOKIE_NAME,
   verifyPassword,
 } from '../lib/auth';
-import { getSupabaseServerClient, isSupabaseConfigured } from '../lib/supabase';
+import { isDatabaseConfigured, queryOne } from '../lib/db';
 
 /**
  * User account routes — signup / login / logout / me.
@@ -30,33 +30,12 @@ function bodyString(body: unknown, key: string): unknown {
   return (body as Record<string, unknown> | null)?.[key];
 }
 
-/**
- * Case-insensitive EXACT username lookup. `ilike` alone is not enough —
- * Postgres treats "_" in the pattern as a wildcard, and usernames may contain
- * underscores. Candidates are fetched broadly, then matched exactly here.
- */
-async function findUserByUsername<T extends { username: string }>(
-  supabase: ReturnType<typeof getSupabaseServerClient>,
-  username: string,
-  columns: string
-): Promise<T | null> {
-  const { data, error } = await supabase
-    .from('users')
-    .select(columns)
-    .ilike('username', username)
-    .limit(20);
-  if (error) throw error;
-  const target = username.toLowerCase();
-  const rows = (data ?? []) as unknown as T[];
-  return rows.find((row: T) => row.username.toLowerCase() === target) ?? null;
-}
-
 // ── POST /api/auth/signup — create account ───────────────────────────────────
 authRouter.post('/signup', async (req, res) => {
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return res.status(503).json({
       success: false,
-      error: 'Database not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in backend/.env',
+      error: 'Database not configured. Set DATABASE_URL in backend/.env',
     });
   }
 
@@ -81,27 +60,34 @@ authRouter.post('/signup', async (req, res) => {
   }
 
   try {
-    const supabase = getSupabaseServerClient();
-
     // Friendly pre-check; the DB unique index is the real guard (race-safe)
-    const existing = await findUserByUsername(supabase, username, 'id');
+    const existing = await queryOne<{ id: string }>(
+      `SELECT id FROM users WHERE lower(username) = lower($1) LIMIT 1`,
+      [username]
+    );
 
     if (existing) {
       return res.status(409).json({ success: false, error: 'Username already taken' });
     }
 
     const passwordHash = await hashPassword(password);
-    const { data: created, error: insertError } = await supabase
-      .from('users')
-      .insert({ username, password_hash: passwordHash })
-      .select('id, username')
-      .single();
-
-    if (insertError) {
-      if (insertError.code === '23505') {
+    let created: { id: string; username: string } | null = null;
+    try {
+      created = await queryOne<{ id: string; username: string }>(
+        `INSERT INTO users (username, password_hash)
+         VALUES ($1, $2)
+         RETURNING id, username`,
+        [username, passwordHash]
+      );
+    } catch (insertErr: unknown) {
+      if ((insertErr as { code?: string })?.code === '23505') {
         return res.status(409).json({ success: false, error: 'Username already taken' });
       }
-      throw insertError;
+      throw insertErr;
+    }
+
+    if (!created) {
+      throw new Error('Failed to insert user');
     }
 
     console.log(`[AUTH] Account created: ${created.username} (${created.id})`);
@@ -119,10 +105,10 @@ authRouter.post('/signup', async (req, res) => {
 
 // ── POST /api/auth/login ─────────────────────────────────────────────────────
 authRouter.post('/login', async (req, res) => {
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return res.status(503).json({
       success: false,
-      error: 'Database not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in backend/.env',
+      error: 'Database not configured. Set DATABASE_URL in backend/.env',
     });
   }
 
@@ -138,11 +124,12 @@ authRouter.post('/login', async (req, res) => {
   }
 
   try {
-    const supabase = getSupabaseServerClient();
-    const user = await findUserByUsername<{ id: string; username: string; password_hash: string }>(
-      supabase,
-      username,
-      'id, username, password_hash'
+    const user = await queryOne<{ id: string; username: string; password_hash: string }>(
+      `SELECT id, username, password_hash
+       FROM users
+       WHERE lower(username) = lower($1)
+       LIMIT 1`,
+      [username]
     );
 
     // Same error for unknown user and wrong password (no account enumeration)
@@ -182,7 +169,7 @@ authRouter.post('/logout', requireAuth, async (req, res) => {
 
 // ── GET /api/auth/me — current user or null (200 either way) ─────────────────
 authRouter.get('/me', async (req, res) => {
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return res.json({ success: true, user: null, configured: false });
   }
 

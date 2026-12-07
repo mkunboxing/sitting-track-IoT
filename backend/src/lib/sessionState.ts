@@ -1,4 +1,4 @@
-import { getSupabaseServerClient, isSupabaseConfigured } from './supabase';
+import { isDatabaseConfigured, query, queryOne } from './db';
 import { currentPostureStretchSeconds } from './sessionService';
 import { calculateSessionOverlapWithInterval, getTimezoneDayBoundaries } from './timeUtils';
 import type { SittingSession } from '../types/sitting';
@@ -171,49 +171,48 @@ function withDisplayFields(row: SittingSession): DisplaySittingSession {
  * is not configured or the queries fail (caller logs and skips the publish).
  */
 export async function buildSessionStateSnapshot(now: Date = new Date()): Promise<SessionStateSnapshot | null> {
-  if (!isSupabaseConfigured()) return null;
+  if (!isDatabaseConfigured()) return null;
 
-  const supabase = getSupabaseServerClient();
   const timeZone = getAppTimezone();
   const { todayDate, todayStartUtc } = getTimezoneDayBoundaries(now, timeZone, null);
 
-  // 1. Active session (ended_at IS NULL) — same query as /status
-  const { data: activeSession, error: activeError } = await supabase
-    .from('sitting_sessions')
-    .select('*')
-    .is('ended_at', null)
-    .order('started_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (activeError) {
-    console.error('[SESSION-STATE] Error fetching active session:', activeError.message);
+  let activeSession: SittingSession | null = null;
+  try {
+    activeSession = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
+  } catch (err: unknown) {
+    console.error('[SESSION-STATE] Error fetching active session:', err instanceof Error ? err.message : err);
     return null;
   }
 
-  // 2. Previous (most recently closed) session — whatever day it ended
-  const { data: previousSession, error: previousError } = await supabase
-    .from('sitting_sessions')
-    .select('*')
-    .not('ended_at', 'is', null)
-    .order('ended_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (previousError) {
-    console.error('[SESSION-STATE] Error fetching previous session:', previousError.message);
+  let previousSession: SittingSession | null = null;
+  try {
+    previousSession = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NOT NULL
+       ORDER BY ended_at DESC
+       LIMIT 1`
+    );
+  } catch (err: unknown) {
+    console.error('[SESSION-STATE] Error fetching previous session:', err instanceof Error ? err.message : err);
     return null;
   }
 
-  // 3. Today's totals — every session that overlaps [todayStartUtc, now].
-  //    ended_at >= todayStart catches anything that ended today; the
-  //    ended_at IS NULL arm keeps a midnight-spanning active session in the
-  //    new day's numbers (overlap math credits only the post-midnight part).
-  const { data: todayCandidates, error: todayError } = await supabase
-    .from('sitting_sessions')
-    .select('*')
-    .or(`ended_at.gte.${todayStartUtc.toISOString()},ended_at.is.null`)
-    .order('started_at', { ascending: false });
-  if (todayError) {
-    console.error('[SESSION-STATE] Error fetching today sessions:', todayError.message);
+  let todayCandidates: SittingSession[] = [];
+  try {
+    const res = await query<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at >= $1 OR ended_at IS NULL
+       ORDER BY started_at DESC`,
+      [todayStartUtc.toISOString()]
+    );
+    todayCandidates = res.rows;
+  } catch (err: unknown) {
+    console.error('[SESSION-STATE] Error fetching today sessions:', err instanceof Error ? err.message : err);
     return null;
   }
 

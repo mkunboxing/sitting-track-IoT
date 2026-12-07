@@ -1,4 +1,4 @@
-import { getSupabaseServerClient, isSupabaseConfigured } from './supabase';
+import { isDatabaseConfigured, query, queryOne } from './db';
 import { eventBroadcaster } from './eventBroadcaster';
 import type { PostureState, SittingSession } from '../types/sitting';
 
@@ -47,7 +47,7 @@ export interface SessionOwner {
   deviceId?: string | null;
 }
 
-export const canUseDatabase = (): boolean => isSupabaseConfigured();
+export const canUseDatabase = (): boolean => isDatabaseConfigured();
 
 /** Minimal shape of a sitting_sessions row needed for posture math */
 export interface PostureSessionRow {
@@ -99,21 +99,14 @@ export async function openSession(
   startedAt?: Date,
   owner?: SessionOwner
 ): Promise<OpenSessionResult> {
-  const supabase = getSupabaseServerClient();
-
   try {
     // 1. Check for existing active session (ended_at IS NULL)
-    const { data: existingActive, error: fetchError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (fetchError) {
-      return { status: 'db_error', error: fetchError.message };
-    }
+    const existingActive = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
 
     // 2. Edge Case Handling: Duplicate START or device restarted while sitting
     if (existingActive) {
@@ -125,39 +118,36 @@ export async function openSession(
     //    Ownership (user_id/device_id) is stamped at open time from the device's
     //    linked account — null stays invisible in every dashboard.
     const startIso = (startedAt ?? new Date()).toISOString();
-    const { data: newSession, error: insertError } = await supabase
-      .from('sitting_sessions')
-      .insert([
-        {
-          started_at: startIso,
-          ended_at: null,
-          duration_seconds: null,
-          posture_state: posture,
-          posture_changed_at: startIso,
-          relax_seconds: 0,
-          attentive_seconds: 0,
-          user_id: owner?.userId ?? null,
-          device_id: owner?.deviceId ?? null,
-        },
-      ])
-      .select()
-      .single();
-
-    if (insertError) {
+    let newSession: SittingSession | null = null;
+    try {
+      newSession = await queryOne<SittingSession>(
+        `INSERT INTO sitting_sessions (
+           started_at, ended_at, duration_seconds, posture_state,
+           posture_changed_at, relax_seconds, attentive_seconds, user_id, device_id
+         )
+         VALUES ($1, NULL, NULL, $2, $3, 0, 0, $4, $5)
+         RETURNING *`,
+        [startIso, posture, startIso, owner?.userId ?? null, owner?.deviceId ?? null]
+      );
+    } catch (insertErr: unknown) {
       // If a race condition triggered the unique index constraint (23505)
-      if (insertError.code === '23505') {
-        const { data: fallbackActive } = await supabase
-          .from('sitting_sessions')
-          .select('*')
-          .is('ended_at', null)
-          .order('started_at', { ascending: false })
-          .limit(1)
-          .single();
-
+      if ((insertErr as { code?: string })?.code === '23505') {
+        const fallbackActive = await queryOne<SittingSession>(
+          `SELECT * FROM sitting_sessions
+           WHERE ended_at IS NULL
+           ORDER BY started_at DESC
+           LIMIT 1`
+        );
         return { status: 'already_active', session: fallbackActive, reason: 'race' };
       }
+      return {
+        status: 'db_error',
+        error: insertErr instanceof Error ? insertErr.message : String(insertErr),
+      };
+    }
 
-      return { status: 'db_error', error: insertError.message };
+    if (!newSession) {
+      return { status: 'db_error', error: 'Failed to insert sitting session' };
     }
 
     // Broadcast change immediately to the owner's open dashboard tabs (< 20ms)
@@ -166,7 +156,7 @@ export async function openSession(
     return { status: 'started', session: newSession };
   } catch (err: unknown) {
     console.error('[SESSION] Unexpected error opening session:', err);
-    return { status: 'db_error', error: 'Internal server error' };
+    return { status: 'db_error', error: err instanceof Error ? err.message : 'Internal server error' };
   }
 }
 
@@ -181,20 +171,13 @@ export async function setPosture(
   startedAt?: Date,
   owner?: SessionOwner
 ): Promise<SetPostureResult> {
-  const supabase = getSupabaseServerClient();
-
   try {
-    const { data: activeSession, error: fetchError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (fetchError) {
-      return { status: 'db_error', error: fetchError.message };
-    }
+    const activeSession = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
 
     // Posture reported while vacant — start tracking in that posture
     if (!activeSession) {
@@ -214,20 +197,19 @@ export async function setPosture(
     const { relaxSeconds, attentiveSeconds } = accumulatePosture(activeSession, now);
     const nowIso = now.toISOString();
 
-    const { data: updatedSession, error: updateError } = await supabase
-      .from('sitting_sessions')
-      .update({
-        posture_state: posture,
-        posture_changed_at: nowIso,
-        relax_seconds: relaxSeconds,
-        attentive_seconds: attentiveSeconds,
-      })
-      .eq('id', activeSession.id)
-      .select()
-      .single();
+    const updatedSession = await queryOne<SittingSession>(
+      `UPDATE sitting_sessions
+       SET posture_state = $1,
+           posture_changed_at = $2,
+           relax_seconds = $3,
+           attentive_seconds = $4
+       WHERE id = $5
+       RETURNING *`,
+      [posture, nowIso, relaxSeconds, attentiveSeconds, activeSession.id]
+    );
 
-    if (updateError) {
-      return { status: 'db_error', error: updateError.message };
+    if (!updatedSession) {
+      return { status: 'db_error', error: 'Failed to update posture' };
     }
 
     // Lightweight push to the owner's dashboard tabs — carries the new posture
@@ -243,7 +225,7 @@ export async function setPosture(
     return { status: 'updated', session: updatedSession };
   } catch (err: unknown) {
     console.error('[SESSION] Unexpected error setting posture:', err);
-    return { status: 'db_error', error: 'Internal server error' };
+    return { status: 'db_error', error: err instanceof Error ? err.message : 'Internal server error' };
   }
 }
 
@@ -258,21 +240,14 @@ export async function setPosture(
  * relax/attentive either.
  */
 export async function closeActiveSession(endedAt?: Date): Promise<CloseSessionResult> {
-  const supabase = getSupabaseServerClient();
-
   try {
     // 1. Find the currently active session (ended_at IS NULL)
-    const { data: activeSession, error: fetchError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (fetchError) {
-      return { status: 'db_error', error: fetchError.message };
-    }
+    const activeSession = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
 
     // 2. Edge Case Handling: Duplicate STOP or STOP without an active session
     if (!activeSession) {
@@ -289,22 +264,21 @@ export async function closeActiveSession(endedAt?: Date): Promise<CloseSessionRe
     // Flush the running posture stretch up to the stop time
     const { relaxSeconds, attentiveSeconds } = accumulatePosture(activeSession, stopTime);
 
-    const { data: updatedSession, error: updateError } = await supabase
-      .from('sitting_sessions')
-      .update({
-        ended_at: stopTime.toISOString(),
-        duration_seconds: durationSeconds,
-        posture_state: null,
-        posture_changed_at: null,
-        relax_seconds: relaxSeconds,
-        attentive_seconds: attentiveSeconds,
-      })
-      .eq('id', activeSession.id)
-      .select()
-      .single();
+    const updatedSession = await queryOne<SittingSession>(
+      `UPDATE sitting_sessions
+       SET ended_at = $1,
+           duration_seconds = $2,
+           posture_state = NULL,
+           posture_changed_at = NULL,
+           relax_seconds = $3,
+           attentive_seconds = $4
+       WHERE id = $5
+       RETURNING *`,
+      [stopTime.toISOString(), durationSeconds, relaxSeconds, attentiveSeconds, activeSession.id]
+    );
 
-    if (updateError) {
-      return { status: 'db_error', error: updateError.message };
+    if (!updatedSession) {
+      return { status: 'db_error', error: 'Failed to close sitting session' };
     }
 
     // Broadcast change immediately to the owner's open dashboard tabs (< 20ms)
@@ -313,7 +287,7 @@ export async function closeActiveSession(endedAt?: Date): Promise<CloseSessionRe
     return { status: 'stopped', session: updatedSession, durationSeconds };
   } catch (err: unknown) {
     console.error('[SESSION] Unexpected error closing session:', err);
-    return { status: 'db_error', error: 'Internal server error' };
+    return { status: 'db_error', error: err instanceof Error ? err.message : 'Internal server error' };
   }
 }
 
@@ -337,20 +311,13 @@ export async function resumePostureAfterAway(
   awaySinceMs: number,
   owner?: SessionOwner
 ): Promise<SetPostureResult> {
-  const supabase = getSupabaseServerClient();
-
   try {
-    const { data: activeSession, error: fetchError } = await supabase
-      .from('sitting_sessions')
-      .select('*')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (fetchError) {
-      return { status: 'db_error', error: fetchError.message };
-    }
+    const activeSession = await queryOne<SittingSession>(
+      `SELECT * FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
 
     // The grace outlived the session — the sit-down simply opens a new one
     if (!activeSession) {
@@ -367,20 +334,19 @@ export async function resumePostureAfterAway(
     const { relaxSeconds, attentiveSeconds } = accumulatePosture(activeSession, new Date(flushUntilMs));
     const returnedIso = returnedAt.toISOString();
 
-    const { data: updatedSession, error: updateError } = await supabase
-      .from('sitting_sessions')
-      .update({
-        posture_state: posture,
-        posture_changed_at: returnedIso,
-        relax_seconds: relaxSeconds,
-        attentive_seconds: attentiveSeconds,
-      })
-      .eq('id', activeSession.id)
-      .select()
-      .single();
+    const updatedSession = await queryOne<SittingSession>(
+      `UPDATE sitting_sessions
+       SET posture_state = $1,
+           posture_changed_at = $2,
+           relax_seconds = $3,
+           attentive_seconds = $4
+       WHERE id = $5
+       RETURNING *`,
+      [posture, returnedIso, relaxSeconds, attentiveSeconds, activeSession.id]
+    );
 
-    if (updateError) {
-      return { status: 'db_error', error: updateError.message };
+    if (!updatedSession) {
+      return { status: 'db_error', error: 'Failed to resume posture' };
     }
 
     // Push the continuation to the owner's dashboard tabs — carries the
@@ -396,87 +362,57 @@ export async function resumePostureAfterAway(
     return { status: 'updated', session: updatedSession };
   } catch (err: unknown) {
     console.error('[SESSION] Unexpected error resuming posture after away:', err);
-    return { status: 'db_error', error: 'Internal server error' };
+    return { status: 'db_error', error: err instanceof Error ? err.message : 'Internal server error' };
   }
 }
 
-/**
- * When the currently active session started (epoch ms), or null when none is
- * active. Used by the MQTT session-events handler (lib/sessionEvents.ts) to
- * spot stale queued SESSION_ENDED events that predate the active session
- * (device sat again while the backend was offline) — those must not close
- * the newer session.
- */
 export async function getActiveSessionStartedAtMs(): Promise<number | null> {
-  if (!isSupabaseConfigured()) return null;
+  if (!isDatabaseConfigured()) return null;
 
   try {
-    const supabase = getSupabaseServerClient();
-    const { data, error } = await supabase
-      .from('sitting_sessions')
-      .select('started_at')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (error || !data) return null;
-    return new Date(data.started_at).getTime();
+    const row = await queryOne<{ started_at: string }>(
+      `SELECT started_at FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
+    return row ? new Date(row.started_at).getTime() : null;
   } catch {
     return null;
   }
 }
 
-/**
- * id of the currently active session (ended_at IS NULL), or null when none /
- * on errors. Used by the away-grace expiry (lib/sessionGrace.ts) to verify it
- * is still closing the same session the grace was armed for — a manual
- * dashboard stop/start or a stale-check close during the window must stand.
- */
 export async function getActiveSessionId(): Promise<string | null> {
-  if (!isSupabaseConfigured()) return null;
+  if (!isDatabaseConfigured()) return null;
 
   try {
-    const supabase = getSupabaseServerClient();
-    const { data, error } = await supabase
-      .from('sitting_sessions')
-      .select('id')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (error || !data) return null;
-    return data.id;
+    const row = await queryOne<{ id: string }>(
+      `SELECT id FROM sitting_sessions
+       WHERE ended_at IS NULL
+       ORDER BY started_at DESC
+       LIMIT 1`
+    );
+    return row?.id ?? null;
   } catch {
     return null;
   }
 }
 
-/**
- * Liveness touch — keeps last_heartbeat_at fresh while a device keeps posting
- * HTTP telemetry (throttled by the caller). The /status endpoint's
- * stale-session auto-close (30s/8h) keeps working unchanged as a backstop.
- */
 export async function touchActiveSessionHeartbeat(): Promise<void> {
-  if (!isSupabaseConfigured()) return;
+  if (!isDatabaseConfigured()) return;
 
   try {
-    const supabase = getSupabaseServerClient();
-    const { data: activeSession } = await supabase
-      .from('sitting_sessions')
-      .select('id')
-      .is('ended_at', null)
-      .order('started_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (!activeSession) return;
-
-    await supabase
-      .from('sitting_sessions')
-      .update({ last_heartbeat_at: new Date().toISOString() })
-      .eq('id', activeSession.id);
+    await query(
+      `UPDATE sitting_sessions
+       SET last_heartbeat_at = $1
+       WHERE id = (
+         SELECT id FROM sitting_sessions
+         WHERE ended_at IS NULL
+         ORDER BY started_at DESC
+         LIMIT 1
+       )`,
+      [new Date().toISOString()]
+    );
   } catch (err: unknown) {
     console.error('[SESSION] Heartbeat touch failed:', err);
   }

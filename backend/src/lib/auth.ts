@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { createHash, randomBytes } from 'crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import { getSupabaseServerClient, isSupabaseConfigured } from './supabase';
+import { isDatabaseConfigured, query, queryOne } from './db';
 
 /**
  * User authentication — bcrypt password hashing + persistent cookie sessions.
@@ -67,16 +67,18 @@ export function hashToken(token: string): string {
  * The row stays active until logout / manual invalidation — no expiry.
  */
 export async function createAuthSession(userId: string): Promise<string> {
-  const supabase = getSupabaseServerClient();
   const token = generateSessionToken();
 
-  const { error } = await supabase.from('auth_sessions').insert({
-    user_id: userId,
-    token_hash: hashToken(token),
-    active: true,
-  });
-
-  if (error) throw new Error(`Failed to create auth session: ${error.message}`);
+  try {
+    await query(
+      `INSERT INTO auth_sessions (user_id, token_hash, active)
+       VALUES ($1, $2, true)`,
+      [userId, hashToken(token)]
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to create auth session: ${msg}`);
+  }
   return token;
 }
 
@@ -93,40 +95,45 @@ export interface ResolvedSession {
  * invalidating the row kills the cookie immediately.
  */
 export async function resolveSession(token: string): Promise<ResolvedSession | null> {
-  const supabase = getSupabaseServerClient();
+  try {
+    const row = await queryOne<{
+      id: string;
+      user_id: string;
+      login_at: string;
+      username: string;
+    }>(
+      `SELECT a.id, a.user_id, a.login_at, u.username
+       FROM auth_sessions a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.token_hash = $1
+         AND a.active = true
+         AND a.logout_at IS NULL
+       LIMIT 1`,
+      [hashToken(token)]
+    );
 
-  const { data, error } = await supabase
-    .from('auth_sessions')
-    .select('id, user_id, login_at, users(username)')
-    .eq('token_hash', hashToken(token))
-    .eq('active', true)
-    .is('logout_at', null)
-    .maybeSingle();
+    if (!row) return null;
 
-  if (error) throw new Error(`Failed to resolve session: ${error.message}`);
-  if (!data) return null;
-
-  // users(...) is a PostgREST embed over auth_sessions.user_id → users.id
-  const embedded = data.users as { username: string } | { username: string }[] | null;
-  const username = Array.isArray(embedded) ? embedded[0]?.username : embedded?.username;
-  if (!username) return null;
-
-  return {
-    sessionId: data.id,
-    userId: data.user_id,
-    username,
-    loginAt: data.login_at,
-  };
+    return {
+      sessionId: row.id,
+      userId: row.user_id,
+      username: row.username,
+      loginAt: row.login_at,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to resolve session: ${msg}`);
+  }
 }
 
 /** Mark the session logged out (active=false + logout_at) and clear the cookie. */
 export async function closeAuthSession(token: string): Promise<void> {
-  const supabase = getSupabaseServerClient();
-  await supabase
-    .from('auth_sessions')
-    .update({ active: false, logout_at: new Date().toISOString() })
-    .eq('token_hash', hashToken(token))
-    .eq('active', true);
+  await query(
+    `UPDATE auth_sessions
+     SET active = false, logout_at = $1
+     WHERE token_hash = $2 AND active = true`,
+    [new Date().toISOString(), hashToken(token)]
+  );
 }
 
 // ── Cookie handling ──────────────────────────────────────────────────────────
@@ -160,7 +167,7 @@ export const requireAuth: RequestHandler = async (
 ) => {
   try {
     const token = req.cookies?.[SESSION_COOKIE_NAME];
-    if (!token || !isSupabaseConfigured()) {
+    if (!token || !isDatabaseConfigured()) {
       res.status(401).json({ success: false, error: 'Authentication required' });
       return;
     }

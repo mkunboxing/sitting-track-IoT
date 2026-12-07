@@ -1,4 +1,4 @@
-import { getSupabaseServerClient } from './supabase';
+import { query, queryOne } from './db';
 import { hashPassword, verifyPassword } from './auth';
 
 /**
@@ -24,33 +24,30 @@ export function isValidDeviceId(deviceId: string): boolean {
 
 /** user_id of the account a device is linked to, or null (unlinked/unknown). */
 export async function getDeviceOwnerUserId(deviceId: string): Promise<string | null> {
-  const supabase = getSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('devices')
-    .select('user_id')
-    .eq('device_id', deviceId)
-    .maybeSingle();
-
-  if (error) {
-    console.error(`[DEVICES] Owner lookup failed for ${deviceId}:`, error.message);
+  try {
+    const row = await queryOne<{ user_id: string | null }>(
+      `SELECT user_id FROM devices WHERE device_id = $1 LIMIT 1`,
+      [deviceId]
+    );
+    return row?.user_id ?? null;
+  } catch (err: unknown) {
+    console.error(`[DEVICES] Owner lookup failed for ${deviceId}:`, err instanceof Error ? err.message : err);
     return null;
   }
-  return data?.user_id ?? null;
 }
 
 /** All device_ids linked to a user (empty when they have none). */
 export async function getUserDeviceIds(userId: string): Promise<string[]> {
-  const supabase = getSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('devices')
-    .select('device_id')
-    .eq('user_id', userId);
-
-  if (error) {
-    console.error(`[DEVICES] Device list failed for user ${userId}:`, error.message);
+  try {
+    const result = await query<{ device_id: string }>(
+      `SELECT device_id FROM devices WHERE user_id = $1`,
+      [userId]
+    );
+    return result.rows.map((row) => row.device_id);
+  } catch (err: unknown) {
+    console.error(`[DEVICES] Device list failed for user ${userId}:`, err instanceof Error ? err.message : err);
     return [];
   }
-  return (data ?? []).map((row) => row.device_id);
 }
 
 export interface TrackerDeviceRow {
@@ -61,18 +58,19 @@ export interface TrackerDeviceRow {
 }
 
 export async function listDevicesForUser(userId: string): Promise<TrackerDeviceRow[]> {
-  const supabase = getSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('devices')
-    .select('id, device_id, name, created_at')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: true });
-
-  if (error) {
-    console.error(`[DEVICES] Device list failed for user ${userId}:`, error.message);
+  try {
+    const result = await query<TrackerDeviceRow>(
+      `SELECT id, device_id, name, created_at
+       FROM devices
+       WHERE user_id = $1
+       ORDER BY created_at ASC`,
+      [userId]
+    );
+    return result.rows;
+  } catch (err: unknown) {
+    console.error(`[DEVICES] Device list failed for user ${userId}:`, err instanceof Error ? err.message : err);
     return [];
   }
-  return data ?? [];
 }
 
 export type LinkDeviceResult =
@@ -104,16 +102,21 @@ export async function linkDevice(
 ): Promise<LinkDeviceResult> {
   if (!isValidDeviceId(deviceId)) return { status: 'invalid_device_id' };
 
-  const supabase = getSupabaseServerClient();
-
   try {
-    const { data: existing, error: fetchError } = await supabase
-      .from('devices')
-      .select('id, device_id, user_id, name, device_secret, created_at')
-      .eq('device_id', deviceId)
-      .maybeSingle();
-
-    if (fetchError) return { status: 'db_error', error: fetchError.message };
+    const existing = await queryOne<{
+      id: string;
+      device_id: string;
+      user_id: string | null;
+      name: string;
+      device_secret: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, device_id, user_id, name, device_secret, created_at
+       FROM devices
+       WHERE device_id = $1
+       LIMIT 1`,
+      [deviceId]
+    );
 
     const friendlyName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 64) : null;
 
@@ -135,42 +138,42 @@ export async function linkDevice(
         if (!ok) return { status: 'invalid_secret' };
       }
 
-      const { data: updated, error: updateError } = await supabase
-        .from('devices')
-        .update({ user_id: userId, ...(friendlyName ? { name: friendlyName } : {}) })
-        .eq('id', existing.id)
-        .select('id, device_id, name, created_at')
-        .single();
+      const updated = await queryOne<TrackerDeviceRow>(
+        `UPDATE devices
+         SET user_id = $1,
+             name = COALESCE($2, name)
+         WHERE id = $3
+         RETURNING id, device_id, name, created_at`,
+        [userId, friendlyName, existing.id]
+      );
 
-      if (updateError) return { status: 'db_error', error: updateError.message };
+      if (!updated) return { status: 'db_error', error: 'Failed to update device' };
 
-      await backfillActiveSessionOwner(supabase, deviceId, userId);
+      await backfillActiveSessionOwner(deviceId, userId);
       return { status: 'linked', device: updated };
     }
 
     // First claim of an unknown device_id — register + link. A secret provided
     // here is stored (hashed) so releasing and re-claiming later requires it.
-    const { data: created, error: insertError } = await supabase
-      .from('devices')
-      .insert({
-        device_id: deviceId,
-        user_id: userId,
-        name: friendlyName ?? 'Desk Sensor',
-        device_secret:
-          typeof secret === 'string' && secret.length > 0 ? await hashPassword(secret) : null,
-      })
-      .select('id, device_id, name, created_at')
-      .single();
+    const hashedSecret =
+      typeof secret === 'string' && secret.length > 0 ? await hashPassword(secret) : null;
 
-    if (insertError) {
+    try {
+      const created = await queryOne<TrackerDeviceRow>(
+        `INSERT INTO devices (device_id, user_id, name, device_secret)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, device_id, name, created_at`,
+        [deviceId, userId, friendlyName ?? 'Desk Sensor', hashedSecret]
+      );
+      if (!created) return { status: 'db_error', error: 'Failed to insert device' };
+      return { status: 'linked', device: created };
+    } catch (insertErr: unknown) {
       // Lost a claim race (unique index) — re-read and report honestly
-      if (insertError.code === '23505') return { status: 'taken' };
-      return { status: 'db_error', error: insertError.message };
+      if ((insertErr as { code?: string })?.code === '23505') return { status: 'taken' };
+      throw insertErr;
     }
-
-    return { status: 'linked', device: created };
   } catch (err: unknown) {
-    return { status: 'db_error', error: String(err) };
+    return { status: 'db_error', error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -186,37 +189,36 @@ export type UnlinkDeviceResult =
 export async function unlinkDevice(userId: string, deviceId: string): Promise<UnlinkDeviceResult> {
   if (!isValidDeviceId(deviceId)) return { status: 'not_owned' };
 
-  const supabase = getSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('devices')
-    .update({ user_id: null })
-    .eq('device_id', deviceId)
-    .eq('user_id', userId)
-    .select('id');
-
-  if (error) return { status: 'db_error', error: error.message };
-  return (data ?? []).length > 0 ? { status: 'unlinked' } : { status: 'not_owned' };
+  try {
+    const result = await query<{ id: string }>(
+      `UPDATE devices
+       SET user_id = NULL
+       WHERE device_id = $1 AND user_id = $2
+       RETURNING id`,
+      [deviceId, userId]
+    );
+    return result.rows.length > 0 ? { status: 'unlinked' } : { status: 'not_owned' };
+  } catch (err: unknown) {
+    return { status: 'db_error', error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** Assign the device's still-open session (opened while unlinked) to its new owner. */
-async function backfillActiveSessionOwner(
-  supabase: ReturnType<typeof getSupabaseServerClient>,
-  deviceId: string,
-  userId: string
-): Promise<void> {
-  const { data, error } = await supabase
-    .from('sitting_sessions')
-    .update({ user_id: userId })
-    .eq('device_id', deviceId)
-    .is('ended_at', null)
-    .is('user_id', null)
-    .select('id');
-
-  if (error) {
-    console.error(`[DEVICES] Active-session backfill failed for ${deviceId}:`, error.message);
-    return;
-  }
-  if ((data ?? []).length > 0) {
-    console.log(`[DEVICES] ${deviceId}: assigned its active session to user ${userId}`);
+async function backfillActiveSessionOwner(deviceId: string, userId: string): Promise<void> {
+  try {
+    const result = await query<{ id: string }>(
+      `UPDATE sitting_sessions
+       SET user_id = $1
+       WHERE device_id = $2
+         AND ended_at IS NULL
+         AND user_id IS NULL
+       RETURNING id`,
+      [userId, deviceId]
+    );
+    if (result.rows.length > 0) {
+      console.log(`[DEVICES] ${deviceId}: assigned its active session to user ${userId}`);
+    }
+  } catch (err: unknown) {
+    console.error(`[DEVICES] Active-session backfill failed for ${deviceId}:`, err instanceof Error ? err.message : err);
   }
 }
